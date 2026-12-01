@@ -54,7 +54,6 @@ struct BrowserInstance {
     QString lastTime;
     qint64 ignoreUntilMs = 0;
 };
-
 QString extractCoords(const QString& url) {
     static QRegularExpression rx(R"((-?\d+\.\d+,-?\d+\.\d+,\d+(?:\.\d+)?))");
     auto match = rx.match(url);
@@ -66,12 +65,6 @@ QString replaceCoords(const QString& targetUrl, const QString& newCoords) {
     QString updated = targetUrl;
     if (updated.contains(rx)) updated.replace(rx, newCoords);
     return updated;
-}
-
-QString extractForecastTime(const QString& url) {
-    static QRegularExpression timeRx(R"(,(\d{4}-\d{2}-\d{2}-\d{2}))");
-    auto match = timeRx.match(url);
-    return match.hasMatch() ? match.captured(1) : QString();
 }
 
 QString setForecastTimeInUrl(const QString& url, const QString& newTime) {
@@ -130,35 +123,50 @@ void applyTimeToBrowser(BrowserInstance* target, const QString& forecastTime, qi
         target->webview->ExecuteScript(reinterpret_cast<LPCWSTR>(js.utf16()), nullptr);
     }
 }
-
 void attachBrowser(ICoreWebView2Environment* env, QQuickWindow* window,
                    BrowserInstance* self, const QList<BrowserInstance*>& allBrowsers, QObject* rootCtrl) {
     Q_UNUSED(rootCtrl);
     if (!env || !window || !self->pane) return;
 
-    HWND hwnd = reinterpret_cast<HWND>(window->winId());
+    HWND mainHwnd = reinterpret_cast<HWND>(window->winId());
+
+    HWND clipHwnd = CreateWindowExW(
+        0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        0, 0, 100, 100,
+        mainHwnd, nullptr, GetModuleHandle(nullptr), nullptr
+    );
+
     QString initialUrl = self->pane->property("targetUrl").toString();
     self->lastCoords = extractCoords(initialUrl);
 
     auto ctrlHandler = MakeHandler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(
         IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
-        [hwnd, window, self, allBrowsers, initialUrl](HRESULT res, ICoreWebView2Controller* controller) -> HRESULT {
+        [clipHwnd, window, self, allBrowsers, initialUrl](HRESULT res, ICoreWebView2Controller* controller) -> HRESULT {
             if (FAILED(res) || !controller) return res;
 
             self->controller = controller;
             self->controller->AddRef();
 
-            auto updateBounds = [window, self]() {
-                if (!self->controller) return;
+            auto updateBounds = [window, clipHwnd, self]() {
+                if (!self->controller || !clipHwnd) return;
                 qreal dpr = window->effectiveDevicePixelRatio();
                 QPointF topLeft = self->pane->mapToScene(QPointF(0, 0));
-                RECT bounds = {
-                    static_cast<LONG>(topLeft.x() * dpr),
-                    static_cast<LONG>(topLeft.y() * dpr),
-                    static_cast<LONG>((topLeft.x() + self->pane->width()) * dpr),
-                    static_cast<LONG>((topLeft.y() + self->pane->height()) * dpr)
-                };
-                self->controller->put_Bounds(bounds);
+
+                int x = static_cast<int>(topLeft.x() * dpr);
+                int y = static_cast<int>(topLeft.y() * dpr);
+                int w = static_cast<int>(self->pane->width() * dpr);
+                int h = static_cast<int>(self->pane->height() * dpr);
+
+                SetWindowPos(clipHwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+                // Обрізаємо сторінку з усіх 4 сторін
+                int anchorL = static_cast<int>(0 * dpr);
+                int anchorT = static_cast<int>(0 * dpr);
+                int anchorR = static_cast<int>(0 * dpr);
+                int anchorB = static_cast<int>(70 * dpr);
+                RECT webBounds = { -anchorL, -anchorT, w + anchorR, h + anchorB };
+                self->controller->put_Bounds(webBounds);
             };
             updateBounds();
 
@@ -169,6 +177,24 @@ void attachBrowser(ICoreWebView2Environment* env, QQuickWindow* window,
 
                 QString hookScript = R"(
                     (function() {
+                        window.__isSyncing = false;
+                        const attachLiveEvents = function(mapObj) {
+                            if (!mapObj || mapObj.__liveHooked) return;
+                            mapObj.__liveHooked = true;
+                            if (typeof mapObj.on === 'function') {
+                                mapObj.on('move', function() {
+                                    if (window.__isSyncing) return;
+                                    try {
+                                        const c = mapObj.getCenter();
+                                        let z = mapObj.getZoom();
+                                        const isMapLibre = (typeof mapObj.jumpTo === 'function' && typeof mapObj.setView !== 'function');
+                                        if (isMapLibre) z = z + 1;
+                                        window.chrome.webview.postMessage('SYNC:' + c.lat.toFixed(4) + ',' + c.lng.toFixed(4) + ',' + z.toFixed(2));
+                                    } catch (e) {}
+                                });
+                            }
+                        };
+
                         const origCall = Function.prototype.call;
                         Function.prototype.call = function(thisArg, ...args) {
                             if (thisArg && typeof thisArg === 'object') {
@@ -176,6 +202,7 @@ void attachBrowser(ICoreWebView2Environment* env, QQuickWindow* window,
                                     ((typeof thisArg.setView === 'function' && typeof thisArg.panTo === 'function') ||
                                      (typeof thisArg.jumpTo === 'function' && typeof thisArg.flyTo === 'function'))) {
                                     window.__windyMap = thisArg;
+                                    attachLiveEvents(thisArg);
                                 }
                                 if (!window.__windyStore &&
                                     typeof thisArg.get === 'function' &&
@@ -193,11 +220,69 @@ void attachBrowser(ICoreWebView2Environment* env, QQuickWindow* window,
                     })();
                 )";
                 webview->AddScriptToExecuteOnDocumentCreated(reinterpret_cast<LPCWSTR>(hookScript.utf16()), nullptr);
+                EventRegistrationToken msgToken;
+                auto webMsgHandler = MakeHandler<ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs*>(
+                    IID_ICoreWebView2WebMessageReceivedEventHandler,
+                    [self, allBrowsers](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                        LPWSTR msgRaw = nullptr;
+                        args->TryGetWebMessageAsString(&msgRaw);
+                        if (!msgRaw) return S_OK;
 
-                EventRegistrationToken token;
+                        QString msg = QString::fromWCharArray(msgRaw);
+                        CoTaskMemFree(msgRaw);
+
+                        if (msg.startsWith("SYNC:")) {
+                            QString newCoords = msg.mid(5);
+                            if (newCoords == self->lastCoords) return S_OK;
+                            self->lastCoords = newCoords;
+
+                            QStringList parts = newCoords.split(',');
+                            if (parts.size() == 3) {
+                                qint64 now = QDateTime::currentMSecsSinceEpoch();
+                                for (BrowserInstance* other : allBrowsers) {
+                                    if (other == self || !other->webview) continue;
+
+                                    other->ignoreUntilMs = now + 500;
+                                    other->lastCoords = newCoords;
+
+                                    if (other->urlInput) {
+                                        QString otherUrl = other->urlInput->property("text").toString();
+                                        QString updatedUrl = replaceCoords(otherUrl, newCoords);
+                                        if (updatedUrl != otherUrl) {
+                                            other->urlInput->setProperty("text", updatedUrl);
+                                        }
+                                    }
+
+                                    QString js = QString(R"(
+                                        (function() {
+                                            window.__isSyncing = true;
+                                            clearTimeout(window.__syncTimer);
+                                            window.__syncTimer = setTimeout(() => { window.__isSyncing = false; }, 350);
+
+                                            const m = window.__windyMap || (window.W && window.W.map);
+                                            const z = parseFloat(%3);
+                                            if (m) {
+                                                if (typeof m.setView === 'function') {
+                                                    m.setView([%1, %2], z, { animate: false });
+                                                } else if (typeof m.jumpTo === 'function') {
+                                                    m.jumpTo({ center: [%2, %1], zoom: z - 1 });
+                                                }
+                                            }
+                                        })();
+                                    )").arg(parts.at(0), parts.at(1), parts.at(2));
+
+                                    other->webview->ExecuteScript(reinterpret_cast<LPCWSTR>(js.utf16()), nullptr);
+                                }
+                            }
+                        }
+                        return S_OK;
+                    });
+                webview->add_WebMessageReceived(webMsgHandler, &msgToken);
+
+                EventRegistrationToken srcToken;
                 auto sourceChangedHandler = MakeHandler<ICoreWebView2SourceChangedEventHandler, ICoreWebView2*, ICoreWebView2SourceChangedEventArgs*>(
                     IID_ICoreWebView2SourceChangedEventHandler,
-                    [self, allBrowsers](ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
+                    [self](ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
                         LPWSTR uriRaw = nullptr;
                         sender->get_Source(&uriRaw);
                         if (!uriRaw) return S_OK;
@@ -206,56 +291,9 @@ void attachBrowser(ICoreWebView2Environment* env, QQuickWindow* window,
                         CoTaskMemFree(uriRaw);
 
                         if (self->urlInput) self->urlInput->setProperty("text", currentUrl);
-
-                        qint64 now = QDateTime::currentMSecsSinceEpoch();
-                        QString newCoords = extractCoords(currentUrl);
-
-                        if (now < self->ignoreUntilMs) {
-                            if (!newCoords.isEmpty()) self->lastCoords = newCoords;
-                            return S_OK;
-                        }
-
-                        if (!newCoords.isEmpty() && newCoords != self->lastCoords) {
-                            self->lastCoords = newCoords;
-                            QStringList parts = newCoords.split(',');
-
-                            if (parts.size() == 3) {
-                                for (BrowserInstance* other : allBrowsers) {
-                                    if (other == self || !other->webview || !other->urlInput) continue;
-
-                                    QString otherUrl = other->urlInput->property("text").toString();
-                                    QString updatedUrl = replaceCoords(otherUrl, newCoords);
-
-                                    if (updatedUrl != otherUrl) {
-                                        other->ignoreUntilMs = now + 500;
-                                        other->lastCoords = newCoords;
-                                        other->urlInput->setProperty("text", updatedUrl);
-
-                                        QString js = QString(R"(
-                                            (function() {
-                                                window.history.replaceState(null, '', '%4');
-                                                const m = window.__windyMap || (window.W && window.W.map);
-                                                const z = parseFloat(%3);
-                                                if (m) {
-                                                    if (typeof m.setView === 'function') {
-                                                        m.setView([%1, %2], z, { animate: false });
-                                                        if (typeof m.setZoom === 'function') m.setZoom(z, { animate: false });
-                                                    } else if (typeof m.jumpTo === 'function') {
-                                                        m.jumpTo({ center: [%2, %1], zoom: z - 1 });
-                                                    }
-                                                }
-                                            })();
-                                        )").arg(parts.at(0), parts.at(1), parts.at(2), updatedUrl);
-
-                                        other->webview->ExecuteScript(reinterpret_cast<LPCWSTR>(js.utf16()), nullptr);
-                                    }
-                                }
-                            }
-                        }
-
                         return S_OK;
                     });
-                webview->add_SourceChanged(sourceChangedHandler, &token);
+                webview->add_SourceChanged(sourceChangedHandler, &srcToken);
 
                 QTimer* reloadWatcher = new QTimer(window);
                 QObject::connect(reloadWatcher, &QTimer::timeout, [self, lastReload = 0]() mutable {
@@ -278,16 +316,16 @@ void attachBrowser(ICoreWebView2Environment* env, QQuickWindow* window,
             QObject::connect(self->pane, &QQuickItem::widthChanged, updateBounds);
             QObject::connect(self->pane, &QQuickItem::heightChanged, updateBounds);
 
-            QObject::connect(window, &QObject::destroyed, [self]() {
+            QObject::connect(window, &QObject::destroyed, [self, clipHwnd]() {
                 if (self->webview) { self->webview->Release(); self->webview = nullptr; }
                 if (self->controller) { self->controller->Close(); self->controller->Release(); self->controller = nullptr; }
+                if (clipHwnd) { DestroyWindow(clipHwnd); }
             });
             return S_OK;
         });
 
-    env->CreateCoreWebView2Controller(hwnd, ctrlHandler);
+    env->CreateCoreWebView2Controller(clipHwnd, ctrlHandler);
 }
-
 int main(int argc, char *argv[]) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     QGuiApplication app(argc, argv);
